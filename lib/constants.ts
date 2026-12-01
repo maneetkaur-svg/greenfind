@@ -27,6 +27,11 @@ export const ENTITY_TYPES = [
   ['public_ltd', 'Public Limited'], ['trust', 'Trust'], ['foreign', 'Foreign'],
 ] as const;
 
+/** Entity types a vendor may pick on the onboarding forms. Proprietorship is
+ *  no longer offered there; ENTITY_TYPES keeps it so existing records and
+ *  data import still label and normalise it. */
+export const ONBOARD_ENTITY_TYPES = ENTITY_TYPES.filter(([code]) => code !== 'proprietorship');
+
 export const MSME_CATEGORIES = [
   ['micro', 'Micro'], ['small', 'Small'], ['medium', 'Medium'],
 ] as const;

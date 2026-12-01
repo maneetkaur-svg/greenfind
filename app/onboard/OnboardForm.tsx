@@ -140,6 +140,16 @@ export default function OnboardForm() {
           Reference {result.siteCode} under company {result.companyCode}. Our team will review
           what you have submitted and be in touch.
         </p>
+        <div className="card p-4 mt-5 text-left" style={{ background: 'var(--p50)', borderColor: 'var(--p100)' }}>
+          <div className="text-[13.5px] font-bold mb-1" style={{ color: 'var(--head)' }}>
+            Next: complete your Greenfind profile
+          </div>
+          <p className="text-[13px]" style={{ color: 'var(--muted)' }}>
+            Three short steps — Company &amp; KYB, Facility, and Payments. We&apos;ll also send you
+            this link on <b>WhatsApp and email</b> as a reminder.
+          </p>
+          <a href="/onboard/full" className="btn btn-p mt-3 inline-block">Complete your profile</a>
+        </div>
         {error && <div className="note a mt-4 text-left">{error}</div>}
       </div>
     );
