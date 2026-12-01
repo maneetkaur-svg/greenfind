@@ -23,7 +23,7 @@ test.describe('creating a vendor', () => {
   test('walks the wizard and saves', async ({ page }) => {
     await page.goto('/vendors/new');
 
-    // --- Step 1: registration and identity together ---
+    // --- Step 1: Company & KYB ---
     await page.getByLabel('GSTIN').fill(gstin);
     await expect(page.getByText(gstin.slice(2, 12))).toBeVisible();   // PAN derived
     await page.getByLabel('Industry type').selectOption('recycling');
@@ -36,22 +36,19 @@ test.describe('creating a vendor', () => {
     await page.getByLabel('Legal name').fill(legalName);
     await page.getByLabel('Registered as an MSME').selectOption('false');
 
-    // --- Address ---
+    // --- Geography and contacts, still on Company & KYB ---
+    await page.getByRole('button', { name: 'North', exact: false }).first().click();
+    await page.locator('#c0_name').fill('Test Primary');
+    await page.locator('#c0_mobile').fill('9876543210');
+    await page.locator('#c1_name').fill('Test Secondary');
+    await page.locator('#c1_mobile').fill('9876543211');
+
+    // --- Facility ---
     await page.getByRole('button', { name: 'Continue' }).click();
     await page.getByLabel('Address').fill('Plot 14, Test Industrial Area');
     await page.getByLabel('City').fill('Alwar');
     await page.getByLabel('State').selectOption('Rajasthan');
     await page.getByLabel('Pincode').fill('301707');
-
-    // --- Geography ---
-    await page.getByRole('button', { name: 'Continue' }).click();
-    await page.getByRole('button', { name: 'North', exact: false }).first().click();
-
-    // --- Contacts ---
-    await page.getByRole('button', { name: 'Continue' }).click();
-    await page.locator('#c0_name').fill('Test Primary');
-    await page.locator('#c0_mobile').fill('9876543210');
-    await page.locator('#c1_name').fill('Test Secondary');
 
     // --- straight to the end ---
     await page.getByRole('button', { name: 'Skip to review' }).click();
