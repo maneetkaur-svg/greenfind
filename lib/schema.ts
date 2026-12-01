@@ -70,11 +70,9 @@ export const SECTIONS: Section[] = [
       { key: 'year_established', label: 'Year established', type: 'number', half: true,
         placeholder: '2016', hint: '1900 to the current year.' },
       { key: 'website', label: 'Website', type: 'text', max: 255, half: true },
-      { key: 'proprietor_pan', label: "Proprietor's PAN number (Proprietorship / One Person Company)", type: 'text', max: 10, half: true,
-        hint: 'For sole proprietorships and one-person businesses only.' },
-      { key: 'proprietor_aadhaar_last4', label: "Proprietor's Aadhaar (last four digits)", type: 'text', max: 4, half: true,
-        hint: 'Proprietorship / One Person Company only.' },
-      { key: 'proprietor_same_as_poc', label: 'Proprietor is the same person as the point of contact', type: 'bool' },
+      // proprietor_pan / proprietor_aadhaar_last4 / proprietor_same_as_poc are
+      // no longer shown or collected (Proprietorship dropped from onboarding).
+      // The company columns are kept; existing values are left untouched.
       { key: 'manufactures_in_house', label: 'Are the products/goods manufactured in-house, or outsourced?',
         type: 'bool', hint: 'Yes = in-house. No = outsourced.' },
     ],

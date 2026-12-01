@@ -3,7 +3,7 @@ import { useEffect, useState, useMemo } from 'react';
 import FieldGrid from '@/app/(app)/vendors/FieldGrid';
 import PlantBlocks, { blankPlant, type Plant } from '@/app/(app)/vendors/PlantBlocks';
 import { SECTIONS } from '@/lib/schema';
-import { INDUSTRIES, REGIONS, STATES, RX, panFromGstin, stateFromGstin } from '@/lib/constants';
+import { INDUSTRIES, REGIONS, STATES, RX, ONBOARD_ENTITY_TYPES, panFromGstin, stateFromGstin } from '@/lib/constants';
 import { createClient } from '@/lib/supabase/client';
 import { fileValidationError, MAX_FILE_BYTES_DIRECT } from '@/lib/fileUpload';
 import { submitVendorSignupFull } from './actions';
@@ -27,7 +27,10 @@ const sec = (id: string) => SECTIONS.find(s => s.id === id)!;
 // vendor exists, because a document needs a site to attach to (same
 // constraint the quick form and the internal Add Vendor wizard both have).
 type Pending = { file: File; number: string; validUntil: string };
-const CONTEXTUAL_DOC_CODES = ['gst', 'pan', 'udyam', 'cheque', 'nda', 'cto', 'epr'];
+const CONTEXTUAL_DOC_CODES = ['gst', 'pan', 'udyam', 'cheque', 'cto', 'epr'];
+// Agreements (the NDA) come later, after onboarding — never asked for here.
+const LATER_DOC_CODES = ['nda'];
+const ENTITY_NEEDS_CIN = ['pvt_ltd', 'public_ltd', 'llp'];
 
 const STATE_ALIASES: Record<string, string> = {
   'Dadra and Nagar Haveli and Daman and Diu': 'DNH & Daman Diu',
@@ -45,10 +48,10 @@ const HOW_HEARD = ['Referral from another vendor', 'Social media', 'Google searc
 
 type Issue = { step: string; text: string };
 
-/** Section by section, like the internal Add Vendor wizard — not a single
- *  long scroll. Every section is reachable at any time (the sidebar list,
+/** Three steps — Company & KYB, Facility, Payments — not a single long
+ *  scroll. Every step is reachable at any time (the sidebar list,
  *  Back/Continue) — nothing blocks moving around. Only Submit itself is
- *  gated, checking everything at once and naming which section to fix. */
+ *  gated, checking everything at once and naming which step to fix. */
 export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRules: DocRule[] }) {
   const [gstin, setGstin] = useState('');
   const [panNumber, setPanNumber] = useState('');
@@ -59,6 +62,7 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
   const [certs, setCerts] = useState<Vals>({});
   const [contacts, setContacts] = useState<Contact[]>([{ ...blankContact }, { ...blankContact }, { ...blankContact }]);
   const [showThirdContact, setShowThirdContact] = useState(false);
+  const [signatorySameAsPoc, setSignatorySameAsPoc] = useState(true);
   const [plants, setPlants] = useState<Plant[]>([]);
   const [geo, setGeo] = useState<string[]>([]);
   const [openRegions, setOpenRegions] = useState<string[]>([]);
@@ -92,25 +96,23 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
     () => industryCats.flatMap(c => c.subs).filter(s => pickedSubs.includes(s.id)),
     [industryCats, pickedSubs]);
   const showCtoEpr = industry === 'recycling' || industry === 'scrap_trading';
-  const docs = useMemo(() => docRules.filter(d => d.industry === industry), [docRules, industry]);
+  const docs = useMemo(
+    () => docRules.filter(d => d.industry === industry && !LATER_DOC_CODES.includes(d.code)),
+    [docRules, industry]);
+  // With a GST certificate attached, the entity type is read off it (lib/
+  // entityFromCertificate.ts) — the dropdown is only for vendors without one.
+  const hasGstCert = !!files.gst;
 
-  const steps = useMemo(() => {
-    const list = [
-      { id: 'identity', label: 'Company' },
-      { id: 'site', label: 'Facility' },
-      { id: 'geography', label: 'Serviceable Geography' },
-      { id: 'contacts', label: 'Contacts' },
-    ];
-    if (industry === 'transportation') list.push({ id: 'operations', label: 'Fleet' });
-    else if (industry) list.push({ id: 'operations', label: 'Operational Capacity' });
-    list.push({ id: 'commercial', label: 'Commercials' });
-    list.push({ id: 'banking', label: 'Payments and Banking' });
-    list.push({ id: 'agreements', label: 'Agreements' });
-    if (showCtoEpr) list.push({ id: 'cto', label: 'Consent to Operate & EPR' });
-    list.push({ id: 'documents', label: 'Documents' });
-    list.push({ id: 'review', label: 'Review and submit' });
-    return list;
-  }, [industry, showCtoEpr]);
+  // Exactly three steps. Old sections map onto them as:
+  //   company  = KYB (identity) + service category + serviceable geography
+  //              + contacts (+ authorised signatory) + commercials
+  //   facility = facility / address + operational capacity or fleet + CTO/EPR
+  //   payments = banking + remaining documents + submit
+  const steps = [
+    { id: 'company', label: 'Company & KYB' },
+    { id: 'facility', label: 'Facility' },
+    { id: 'payments', label: 'Payments' },
+  ] as const;
   const current = steps[Math.min(step, steps.length - 1)];
   const go = (i: number) => {
     setStep(Math.max(0, Math.min(i, steps.length - 1)));
@@ -239,38 +241,42 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
      only blocks the final Submit. */
   const problems = (): Issue[] => {
     const out: Issue[] = [];
-    if (!pan) out.push({ step: 'identity', text: 'Enter a valid GSTIN.' });
-    else if (panNumber.toUpperCase() !== pan) out.push({ step: 'identity', text: 'The typed PAN does not match the one inside the GSTIN.' });
-    if (!industry) out.push({ step: 'identity', text: 'Choose an industry type.' });
-    if (!String(company.legal_name ?? '').trim()) out.push({ step: 'identity', text: 'Legal name is required.' });
+    if (!pan) out.push({ step: 'company', text: 'Enter a valid GSTIN.' });
+    else if (panNumber.toUpperCase() !== pan) out.push({ step: 'company', text: 'The typed PAN does not match the one inside the GSTIN.' });
+    if (!industry) out.push({ step: 'company', text: 'Choose an industry type.' });
+    if (!String(company.legal_name ?? '').trim()) out.push({ step: 'company', text: 'Legal name is required.' });
+    if (!hasGstCert && ENTITY_NEEDS_CIN.includes(String(company.entity ?? '')) && !String(company.cin ?? '').trim())
+      out.push({ step: 'company', text: 'A CIN / LLPIN is required for Private Limited, Public Limited and LLP.' });
     if (company.is_msme === true && (!company.msme_category || !company.udyam_number))
-      out.push({ step: 'identity', text: 'An MSME needs both an enterprise category and a Udyam number.' });
-    if (!pickedCats.length) out.push({ step: 'identity', text: 'Pick at least one service.' });
+      out.push({ step: 'company', text: 'An MSME needs both an enterprise category and a Udyam number.' });
+    if (!pickedCats.length) out.push({ step: 'company', text: 'Pick at least one service.' });
     for (const id of pickedCats) {
       const c = industryCats.find(x => x.id === id);
       if (c && c.subs.length && !c.subs.some(x => pickedSubs.includes(x.id)))
-        out.push({ step: 'identity', text: `${c.label}: pick at least one sub-category, or remove this service.` });
+        out.push({ step: 'company', text: `${c.label}: pick at least one sub-category, or remove this service.` });
     }
 
-    if (!site.address_line1) out.push({ step: 'site', text: 'Address is required.' });
-    if (!site.city) out.push({ step: 'site', text: 'City is required.' });
-    if (!site.state) out.push({ step: 'site', text: 'State is required.' });
-    if (!RX.pincode.test(String(site.pincode ?? ''))) out.push({ step: 'site', text: 'Pincode must be six digits and cannot start with zero.' });
-
     if (!geoOutsideIndia && geo.length === 0)
-      out.push({ step: 'geography', text: 'Pick at least one serviceable state, or mark this site as serving locations outside India.' });
+      out.push({ step: 'company', text: 'Pick at least one serviceable state, or mark this site as serving locations outside India.' });
 
-    if (!contacts[0].name.trim()) out.push({ step: 'contacts', text: 'The primary contact needs a name.' });
-    if (!contacts[0].mobile.trim()) out.push({ step: 'contacts', text: 'The primary contact needs a mobile number.' });
-    else if (!RX.mobile.test(contacts[0].mobile)) out.push({ step: 'contacts', text: 'Primary contact: mobile must be ten digits starting 6 to 9.' });
-    if (!contacts[1].name.trim()) out.push({ step: 'contacts', text: 'The secondary contact needs a name.' });
-    if (!contacts[1].mobile.trim()) out.push({ step: 'contacts', text: 'The secondary contact needs a mobile number.' });
-    else if (!RX.mobile.test(contacts[1].mobile)) out.push({ step: 'contacts', text: 'Secondary contact: mobile must be ten digits starting 6 to 9.' });
+    if (!contacts[0].name.trim()) out.push({ step: 'company', text: 'The primary contact needs a name.' });
+    if (!contacts[0].mobile.trim()) out.push({ step: 'company', text: 'The primary contact needs a mobile number.' });
+    else if (!RX.mobile.test(contacts[0].mobile)) out.push({ step: 'company', text: 'Primary contact: mobile must be ten digits starting 6 to 9.' });
+    if (!contacts[1].name.trim()) out.push({ step: 'company', text: 'The secondary contact needs a name.' });
+    if (!contacts[1].mobile.trim()) out.push({ step: 'company', text: 'The secondary contact needs a mobile number.' });
+    else if (!RX.mobile.test(contacts[1].mobile)) out.push({ step: 'company', text: 'Secondary contact: mobile must be ten digits starting 6 to 9.' });
+    if (!signatorySameAsPoc && !String(company.authorised_signatory ?? '').trim())
+      out.push({ step: 'company', text: 'Name the authorised signatory, or tick that it is the point of contact.' });
+
+    if (!site.address_line1) out.push({ step: 'facility', text: 'Address is required.' });
+    if (!site.city) out.push({ step: 'facility', text: 'City is required.' });
+    if (!site.state) out.push({ step: 'facility', text: 'State is required.' });
+    if (!RX.pincode.test(String(site.pincode ?? ''))) out.push({ step: 'facility', text: 'Pincode must be six digits and cannot start with zero.' });
 
     const ifsc = String(company.ifsc ?? '');
-    if (ifsc && !RX.ifsc.test(ifsc.toUpperCase())) out.push({ step: 'banking', text: 'IFSC must be eleven characters, like HDFC0000432.' });
+    if (ifsc && !RX.ifsc.test(ifsc.toUpperCase())) out.push({ step: 'payments', text: 'IFSC must be eleven characters, like HDFC0000432.' });
 
-    if (!consent) out.push({ step: 'review', text: 'You must agree to the data-use disclaimer to submit.' });
+    if (!consent) out.push({ step: 'payments', text: 'You must agree to the data-use disclaimer to submit.' });
     return out;
   };
   const problemStepIds = new Set(problems().map(p => p.step));
@@ -300,9 +306,22 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
     }
     setIssues([]); setError(''); setBusy(true);
 
+    // Agreements (NDA) and proprietor details are not collected at onboarding.
+    const {
+      nda_status: _nda, nda_signed_date: _ndaDate,
+      proprietor_pan: _pp, proprietor_aadhaar_last4: _pa, proprietor_same_as_poc: _ps,
+      entity: _entity, cin: _cin, ...companyRest
+    } = company;
+    const companyOut: Vals = {
+      ...companyRest,
+      authorised_signatory: signatorySameAsPoc ? contacts[0].name.trim() : String(company.authorised_signatory ?? '').trim(),
+      // Entity (and CIN with it) only when there is no GST certificate to read it from.
+      ...(!hasGstCert && company.entity ? { entity: company.entity, cin: company.cin } : {}),
+    };
+
     const res = await submitVendorSignupFull({
       gstin, pan_number: panNumber, industry,
-      company, site: { ...site, plants: sameAsRegistered ? [] : plants, geo_outside_india: geoOutsideIndia },
+      company: companyOut, site: { ...site, plants: sameAsRegistered ? [] : plants, geo_outside_india: geoOutsideIndia },
       operations: ops, certificates: showCtoEpr ? certs : {},
       contacts: contacts.map(c => ({ ...c })),
       category_ids: pickedCats, subcategory_ids: pickedSubs, geography: geo,
@@ -341,9 +360,9 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
 
   /** A one-screen gate in front of the form itself — same URL, no route
    *  change, just what renders first. Sets expectations (what this does,
-   *  how long it takes, what to have ready) before the eleven-step form
-   *  starts, so nobody gets three sections in before realising they need
-   *  their GST certificate. */
+   *  how long it takes, what to have ready) before the three-step form
+   *  starts, so nobody gets a step in before realising they need their
+   *  GST certificate. */
   if (!started) {
     return (
       <div className="card p-7 md:p-9" style={{ maxWidth: 640, margin: '0 auto' }}>
@@ -361,7 +380,7 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
           <span className="text-[22px]">⏱️</span>
           <div>
             <div className="text-[13.5px] font-bold" style={{ color: 'var(--head)' }}>About 15–20 minutes</div>
-            <div className="text-[12px]" style={{ color: 'var(--faint)' }}>Company, facility, contacts, banking, agreements and documents — in one sitting.</div>
+            <div className="text-[12px]" style={{ color: 'var(--faint)' }}>Three steps — Company &amp; KYB, Facility, Payments — in one sitting.</div>
           </div>
         </div>
 
@@ -384,7 +403,8 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
             ))}
           </ul>
           <p className="text-[12px] mt-3" style={{ color: 'var(--faint)' }}>
-            Good to also have, if available: a cancelled cheque, a signed NDA, and a company profile or brochure.
+            Good to also have, if available: a cancelled cheque and a company profile or brochure.
+            No GST certificate? You can pick your entity type on the form instead.
           </p>
         </div>
 
@@ -471,8 +491,7 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
       <div className="mb-6">
         <h1 className="text-[24px] font-bold mb-2" style={{ letterSpacing: '-.01em' }}>Complete vendor onboarding</h1>
         <p className="text-[13.5px]" style={{ color: 'var(--muted)' }}>
-          Every section our team would otherwise fill in with you — identity, address, banking,
-          agreements, certificates, categories and documents. Move between sections freely with
+          Three steps: Company &amp; KYB, Facility, and Payments. Move between them freely with
           Back/Continue or the list alongside; only Submit itself checks everything is in. In a
           hurry instead? Use the <a href="/onboard" style={{ color: 'var(--p600)', fontWeight: 600 }}>quick sign-up</a> and
           our team will follow up for the rest.
@@ -523,8 +542,11 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
         <main className="card p-6">
           <h2 className="text-[17px] font-bold mb-1">{current.label}</h2>
 
-          {current.id === 'identity' && (
+          {current.id === 'company' && (
             <>
+              <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)' }}>
+                Company details
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Start with the GSTIN. The PAN sits inside it, which is how the company is recognised.
               </p>
@@ -557,13 +579,37 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                 </div>
               </div>
 
-              <FieldGrid fields={sec('identity').fields.filter(f => !['pan', 'entity', 'manufactures_in_house'].includes(f.key))}
+              <FieldGrid fields={sec('identity').fields.filter(f => !['pan', 'entity', 'cin', 'manufactures_in_house'].includes(f.key))}
                          values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
 
               <div className="mt-5">
                 {renderDocCard('gst')}
                 {renderDocCard('pan')}
                 {company.is_msme === true && renderDocCard('udyam')}
+              </div>
+
+              <div className="mt-5">
+                {hasGstCert ? (
+                  <div className="hint">
+                    Entity type will be read from your GST certificate — nothing to choose here.
+                  </div>
+                ) : (
+                  <div className="grid md:grid-cols-2 gap-4">
+                    <div>
+                      <label className="lab" htmlFor="entity">Entity type</label>
+                      <select id="entity" value={String(company.entity ?? '')}
+                              onChange={e => setCompany(p => ({ ...p, entity: e.target.value }))}>
+                        <option value="">Select…</option>
+                        {ONBOARD_ENTITY_TYPES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+                      </select>
+                      <div className="hint">Only asked when no GST certificate is attached above.</div>
+                    </div>
+                    <div>
+                      <FieldGrid fields={sec('identity').fields.filter(f => f.key === 'cin')}
+                                 values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {industry && (
@@ -582,32 +628,9 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                   </div>
                 </div>
               )}
-            </>
-          )}
-
-          {current.id === 'site' && (
-            <>
-              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
-                Where this plant is. A second plant is described below, not as a separate submission.
-              </p>
-              <FieldGrid fields={sec('site').fields.filter(f => !['gstin', 'industry', 'geo_outside_india'].includes(f.key))}
-                         values={site} onChange={(k, v) => setSite(p => ({ ...p, [k]: v }))} />
-              {gstState && !!site.state && gstState !== String(site.state) && (
-                <div className="err">The GSTIN says {gstState}. These should match.</div>
-              )}
-              {pincodeStatus === 'loading' && <div className="hint">Looking up city and state from the pincode…</div>}
-              {pincodeStatus === 'not_found' && <div className="err">That pincode was not found. Enter city and state yourself.</div>}
-
-              {!sameAsRegistered && (
-                <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
-                  <PlantBlocks plants={plants} onChange={setPlantField} />
-                </div>
-              )}
-            </>
-          )}
-
-          {current.id === 'geography' && (
-            <>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Serviceable geography
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Pick a region and its states appear, all selected. Untick anything you do not serve.
               </p>
@@ -658,11 +681,9 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                 );
               })}
               <div className="hint">{geo.length} of {STATES.length} states selected.</div>
-            </>
-          )}
-
-          {current.id === 'contacts' && (
-            <>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Contacts
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>Two are required.</p>
               {['Primary contact', 'Secondary contact', 'Other contact']
                 .slice(0, showThirdContact ? 3 : 2)
@@ -691,11 +712,67 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                   + Add another contact
                 </button>
               )}
+              <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
+                <div className="text-[12px] font-bold mb-3" style={{ color: 'var(--head)' }}>Authorised signatory</div>
+                <label className="flex items-start gap-2 text-[13px] mb-3" style={{ cursor: 'pointer' }}>
+                  <input type="checkbox" checked={signatorySameAsPoc}
+                         onChange={e => setSignatorySameAsPoc(e.target.checked)}
+                         style={{ width: 'auto', marginTop: 2 }} />
+                  Authorised signatory is the same as the point of contact
+                </label>
+                {signatorySameAsPoc ? (
+                  <div className="hint">
+                    {contacts[0].name.trim()
+                      ? `${contacts[0].name.trim()} (primary contact) will be recorded as the authorised signatory.`
+                      : 'The primary contact above will be recorded as the authorised signatory.'}
+                  </div>
+                ) : (
+                  <div className="grid md:grid-cols-2 gap-4">
+                    <div>
+                      <label className="lab" htmlFor="authorised_signatory">
+                        Authorised signatory&apos;s name <span className="req">*</span>
+                      </label>
+                      <input id="authorised_signatory" maxLength={100}
+                             value={String(company.authorised_signatory ?? '')}
+                             onChange={e => setCompany(p => ({ ...p, authorised_signatory: e.target.value }))} />
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Commercials
+              </div>
+              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>{sec('commercial').blurb}</p>
+              <FieldGrid fields={sec('commercial').fields} values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
             </>
           )}
 
-          {current.id === 'operations' && (
+          {current.id === 'facility' && (
             <>
+              <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)' }}>
+                Facility
+              </div>
+              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
+                Where this plant is. A second plant is described below, not as a separate submission.
+              </p>
+              <FieldGrid fields={sec('site').fields.filter(f => !['gstin', 'industry', 'geo_outside_india'].includes(f.key))}
+                         values={site} onChange={(k, v) => setSite(p => ({ ...p, [k]: v }))} />
+              {gstState && !!site.state && gstState !== String(site.state) && (
+                <div className="err">The GSTIN says {gstState}. These should match.</div>
+              )}
+              {pincodeStatus === 'loading' && <div className="hint">Looking up city and state from the pincode…</div>}
+              {pincodeStatus === 'not_found' && <div className="err">That pincode was not found. Enter city and state yourself.</div>}
+
+              {!sameAsRegistered && (
+                <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
+                  <PlantBlocks plants={plants} onChange={setPlantField} />
+                </div>
+              )}
+              {industry && (
+                <>
+                  <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                    {industry === 'transportation' ? 'Fleet' : 'Operational capacity'}
+                  </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 {sec(industry === 'transportation' ? 'fleet' : 'operations').blurb}
               </p>
@@ -726,34 +803,13 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                   </div>
                 </div>
               )}
-            </>
-          )}
-
-          {current.id === 'commercial' && (
-            <>
-              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>{sec('commercial').blurb}</p>
-              <FieldGrid fields={sec('commercial').fields} values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
-            </>
-          )}
-
-          {current.id === 'banking' && (
-            <>
-              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>{sec('banking').blurb}</p>
-              <FieldGrid fields={sec('banking').fields} values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
-              <div className="mt-5">{renderDocCard('cheque')}</div>
-            </>
-          )}
-
-          {current.id === 'agreements' && (
-            <>
-              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>{sec('agreements').blurb}</p>
-              <FieldGrid fields={sec('agreements').fields} values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
-              <div className="mt-5">{renderDocCard('nda')}</div>
-            </>
-          )}
-
-          {current.id === 'cto' && (
-            <>
+                </>
+              )}
+              {showCtoEpr && (
+                <>
+                  <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                    Consent to Operate &amp; EPR
+                  </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Read off the certificates. Everything here is optional now and can be filled in when the certificate arrives.
               </p>
@@ -763,11 +819,22 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                 <FieldGrid fields={sec('epr').fields} values={certs} onChange={(k, v) => setCerts(p => ({ ...p, [k]: v }))} />
                 <div className="mt-4">{renderDocCard('epr')}</div>
               </div>
+                </>
+              )}
             </>
           )}
 
-          {current.id === 'documents' && (
+          {current.id === 'payments' && (
             <>
+              <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)' }}>
+                Bank and payment details
+              </div>
+              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>{sec('banking').blurb}</p>
+              <FieldGrid fields={sec('banking').fields} values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
+              <div className="mt-5">{renderDocCard('cheque')}</div>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Documents
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Most documents were already asked for on the section they belong to — here is
                 anything left, plus anything extra. PDF, JPG or PNG, up to 10 MB each.
@@ -780,8 +847,8 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                   <div className="grid gap-2">
                     {docs.filter(d => CONTEXTUAL_DOC_CODES.includes(d.code)).map(d => {
                       const ready = !!files[d.code];
-                      const stepId = d.code === 'gst' || d.code === 'pan' || d.code === 'udyam' ? 'identity'
-                        : d.code === 'cheque' ? 'banking' : d.code === 'nda' ? 'agreements' : d.code;
+                      const stepId = d.code === 'cheque' ? 'payments'
+                        : d.code === 'cto' || d.code === 'epr' ? 'facility' : 'company';
                       return (
                         <div key={d.code} className="flex items-center justify-between gap-3">
                           <span className="text-[13px]" style={{ color: 'var(--head)' }}>
@@ -875,11 +942,9 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                   </div>
                 )}
               </div>
-            </>
-          )}
-
-          {current.id === 'review' && (
-            <>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3" style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Review and submit
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 A last look before this is sent to our team.
               </p>
@@ -942,7 +1007,7 @@ export default function FullOnboardForm({ cats, docRules }: { cats: Cat[]; docRu
                     disabled={step === 0} style={step === 0 ? { opacity: .4 } : undefined}>
               Back
             </button>
-            {current.id === 'review' ? (
+            {current.id === 'payments' ? (
               <button type="button" className="btn btn-p" onClick={submit} disabled={busy}>
                 {(busy || uploading) && <span className="spinner" aria-hidden="true" />}
                 {uploading || (busy ? 'Submitting…' : 'Submit')}
