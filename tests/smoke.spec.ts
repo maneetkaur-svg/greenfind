@@ -10,8 +10,8 @@ test.describe('the app loads at all', () => {
   test('add vendor opens with its steps', async ({ page }) => {
     await page.goto('/vendors/new');
     await expect(page.getByRole('heading', { name: 'Add a vendor' })).toBeVisible();
-    await expect(page.getByText('Identity and registration')).toBeVisible();
-    await expect(page.getByText('Documents', { exact: true })).toBeVisible();
+    for (const label of ['Company & KYB', 'Facility', 'Payments'])
+      await expect(page.getByRole('button', { name: label, exact: false }).first()).toBeVisible();
   });
 
   test('signing out sends you back to the login page', async ({ page }) => {

@@ -5,7 +5,7 @@ import Link from 'next/link';
 import FieldGrid from '../FieldGrid';
 import PlantBlocks, { blankPlant, type Plant } from '../PlantBlocks';
 import { SECTIONS, type Field } from '@/lib/schema';
-import { REGIONS, STATES, RX, panFromGstin, stateFromGstin } from '@/lib/constants';
+import { REGIONS, STATES, RX, ONBOARD_ENTITY_TYPES, panFromGstin, stateFromGstin } from '@/lib/constants';
 import { createVendor, lookupCompany, type LookupResult } from './actions';
 import { uploadStaffDocument } from '@/lib/clientDocumentUpload';
 import { fileValidationError, MAX_FILE_BYTES_DIRECT } from '@/lib/fileUpload';
@@ -26,6 +26,13 @@ type Pending = { file: File; number: string; validUntil: string };
 type Vals = Record<string, unknown>;
 const sec = (id: string) => SECTIONS.find(s => s.id === id)!;
 const blank = { name: '', designation: '', mobile: '', email: '' };
+/* Document types asked for right where their field lives — GST, PAN and
+   Udyam under Company & KYB, CTO/EPR under Facility, cancelled cheque under
+   Payments. The Documents section only summarises these, plus leftovers. */
+const CONTEXTUAL_DOC_CODES = ['gst', 'pan', 'udyam', 'cheque', 'cto', 'epr'];
+// Agreements (the NDA) come later, after onboarding — never asked for here.
+const LATER_DOC_CODES = ['nda'];
+const ENTITY_NEEDS_CIN = ['pvt_ltd', 'public_ltd', 'llp'];
 
 export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocRule[] }) {
   const router = useRouter();
@@ -37,6 +44,7 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
   const [certs, setCerts] = useState<Vals>({});
   const [contacts, setContacts] = useState([{ ...blank }, { ...blank }, { ...blank }]);
   const [showThirdContact, setShowThirdContact] = useState(false);
+  const [signatorySameAsPoc, setSignatorySameAsPoc] = useState(true);
   const [plants, setPlants] = useState<Plant[]>([]);
   const [geo, setGeo] = useState<string[]>([]);
   const [openRegions, setOpenRegions] = useState<string[]>([]);
@@ -66,6 +74,7 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
   // Narrowed once, so the union does not have to be re-checked at every use.
   const parent = lookup && lookup.found ? lookup : null;
   const sameAsRegistered = site.is_registered_address !== false;
+  const opsSec = industry === 'transportation' ? 'fleet' : 'operations';
   const plantCount = Math.min(50, Math.max(0, Math.floor(Number(site.plant_count) || 0)));
 
   // The plant block repeats exactly as many times as "How many plants?"
@@ -106,46 +115,36 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
   // number, so adding a new industry (as Warehouse already did once) never
   // silently breaks this.
   const docs = useMemo(() => {
-    if (industry) return docRules.filter(d => d.industry === industry);
-    const industryCount = new Set(docRules.map(d => d.industry)).size;
+    const rules = docRules.filter(d => !LATER_DOC_CODES.includes(d.code));
+    if (industry) return rules.filter(d => d.industry === industry);
+    const industryCount = new Set(rules.map(d => d.industry)).size;
     const counts = new Map<string, number>();
-    docRules.forEach(d => counts.set(d.code, (counts.get(d.code) ?? 0) + 1));
+    rules.forEach(d => counts.set(d.code, (counts.get(d.code) ?? 0) + 1));
     const seen = new Set<string>();
-    return docRules.filter(d => {
+    return rules.filter(d => {
       if (counts.get(d.code) !== industryCount || seen.has(d.code)) return false;
       seen.add(d.code); return true;
     });
   }, [docRules, industry]);
 
-  const steps = useMemo(() => {
-    const list = [
-      { id: 'identity', label: 'KYB' },
-      { id: 'site', label: 'Address' },
-      { id: 'contacts', label: 'Contacts' },
-      { id: 'geography', label: 'Serviceable Geography' },
-    ];
-    if (industry === 'transportation') list.push({ id: 'fleet', label: 'Fleet' });
-    else if (industry) list.push({ id: 'operations', label: 'Operational Capacity' });
-    list.push({ id: 'commercial', label: 'Commercials' });
-    list.push({ id: 'banking', label: 'Payments and Banking' });
-    list.push({ id: 'agreements', label: 'Agreements' });
-    if (industry === 'recycling' || industry === 'scrap_trading') {
-      list.push({ id: 'cto', label: 'Consent to Operate' });
-      list.push({ id: 'epr', label: 'EPR registration' });
-    }
-    list.push({ id: 'documents', label: 'Documents' });
-    list.push({ id: 'review', label: 'Review and create' });
-    return list;
-  }, [industry]);
+  const showCtoEpr = industry === 'recycling' || industry === 'scrap_trading';
+  // With a GST certificate attached, the entity type is read off it once it
+  // uploads (lib/entityFromCertificate.ts) — the dropdown is only for vendors
+  // without one. Same rule as the vendor-facing full onboarding form.
+  const hasGstCert = !!files.gst;
+
+  // Exactly three steps, same as /onboard/full. Old steps map onto them as:
+  //   company  = KYB (identity) + service category + serviceable geography
+  //              + contacts (+ authorised signatory) + commercials
+  //   facility = address (+ plants) + operational capacity or fleet + CTO/EPR
+  //   payments = banking + cancelled cheque and remaining documents + review
+  const steps = [
+    { id: 'company', label: 'Company & KYB' },
+    { id: 'facility', label: 'Facility' },
+    { id: 'payments', label: 'Payments' },
+  ] as const;
 
   const current = steps[Math.min(step, steps.length - 1)];
-
-  /* Document types asked for right on the step their field lives on — GST
-     and PAN on Identity, Udyam on Identity when MSME, cancelled cheque on
-     Banking, CTO/EPR certificates on their own steps. The Documents step
-     itself only shows these as a status summary, plus anything left over
-     (Company profile) and the free-form "add more" flow. */
-  const CONTEXTUAL_DOC_CODES = ['gst', 'pan', 'udyam', 'cheque', 'nda', 'cto', 'epr'];
 
   const renderDocCard = (code: string) => {
     const d = docs.find(x => x.code === code);
@@ -220,50 +219,58 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
      You can move around freely and fill things in any order. Everything is
      checked once, at the end, and each problem says which step it is on. */
   const problems = (): { step: number; text: string }[] => {
-    const at = (id: string) => steps.findIndex(s => s.id === id);
+    const at = (id: (typeof steps)[number]['id']) => steps.findIndex(s => s.id === id);
     const out: { step: number; text: string }[] = [];
 
-    if (!pan) out.push({ step: at('identity'), text: 'Enter a valid GSTIN.' });
+    // ---- Company & KYB ----
+    if (!pan) out.push({ step: at('company'), text: 'Enter a valid GSTIN.' });
     if (customIndustryMode) {
-      if (!customIndustryText.trim()) out.push({ step: at('identity'), text: 'Type the new industry name.' });
-    } else if (!industry) out.push({ step: at('identity'), text: 'Choose an industry type.' });
+      if (!customIndustryText.trim()) out.push({ step: at('company'), text: 'Type the new industry name.' });
+    } else if (!industry) out.push({ step: at('company'), text: 'Choose an industry type.' });
     if (!linked && !company.legal_name)
-      out.push({ step: at('identity'), text: 'Legal name is required.' });
+      out.push({ step: at('company'), text: 'Legal name is required.' });
+    if (!linked && !hasGstCert && ENTITY_NEEDS_CIN.includes(String(company.entity ?? ''))
+        && !String(company.cin ?? '').trim())
+      out.push({ step: at('company'), text: 'A CIN / LLPIN is required for Private Limited, Public Limited and LLP.' });
     if (!linked && company.is_msme === true && (!company.msme_category || !company.udyam_number))
-      out.push({ step: at('identity'), text: 'An MSME needs an enterprise category and a Udyam number.' });
-
-    if (!site.address_line1) out.push({ step: at('site'), text: 'Address is required.' });
-    if (!site.city) out.push({ step: at('site'), text: 'City is required.' });
-    if (!site.state) out.push({ step: at('site'), text: 'State is required.' });
-    if (!RX.pincode.test(String(site.pincode ?? '')))
-      out.push({ step: at('site'), text: 'Pincode must be six digits and cannot start with zero.' });
-
-    if (site.geo_outside_india !== true && geo.length === 0)
-      out.push({ step: at('geography'), text: 'Pick at least one serviceable state, or mark this site as serving locations outside India.' });
-
-    if (!contacts[0].name.trim())
-      out.push({ step: at('contacts'), text: 'The primary contact needs a name.' });
-    if (!contacts[0].mobile.trim())
-      out.push({ step: at('contacts'), text: 'The primary contact needs a mobile number.' });
-    else if (!RX.mobile.test(contacts[0].mobile))
-      out.push({ step: at('contacts'), text: 'Primary contact: mobile must be ten digits starting 6 to 9.' });
-    if (!contacts[1].name.trim())
-      out.push({ step: at('contacts'), text: 'The secondary contact needs a name.' });
-    if (!contacts[1].mobile.trim())
-      out.push({ step: at('contacts'), text: 'The secondary contact needs a mobile number.' });
-    else if (!RX.mobile.test(contacts[1].mobile))
-      out.push({ step: at('contacts'), text: 'Secondary contact: mobile must be ten digits starting 6 to 9.' });
+      out.push({ step: at('company'), text: 'An MSME needs an enterprise category and a Udyam number.' });
 
     for (const id of pickedCats) {
       const c = industryCats.find(x => x.id === id);
       if (c && c.subs.length && !c.subs.some(x => pickedSubs.includes(x.id)))
-        out.push({ step: at('identity'),
+        out.push({ step: at('company'),
                    text: `${c.label}: pick at least one sub-category, or remove the category.` });
     }
 
+    if (site.geo_outside_india !== true && geo.length === 0)
+      out.push({ step: at('company'), text: 'Pick at least one serviceable state, or mark this site as serving locations outside India.' });
+
+    if (!contacts[0].name.trim())
+      out.push({ step: at('company'), text: 'The primary contact needs a name.' });
+    if (!contacts[0].mobile.trim())
+      out.push({ step: at('company'), text: 'The primary contact needs a mobile number.' });
+    else if (!RX.mobile.test(contacts[0].mobile))
+      out.push({ step: at('company'), text: 'Primary contact: mobile must be ten digits starting 6 to 9.' });
+    if (!contacts[1].name.trim())
+      out.push({ step: at('company'), text: 'The secondary contact needs a name.' });
+    if (!contacts[1].mobile.trim())
+      out.push({ step: at('company'), text: 'The secondary contact needs a mobile number.' });
+    else if (!RX.mobile.test(contacts[1].mobile))
+      out.push({ step: at('company'), text: 'Secondary contact: mobile must be ten digits starting 6 to 9.' });
+    if (!linked && !signatorySameAsPoc && !String(company.authorised_signatory ?? '').trim())
+      out.push({ step: at('company'), text: 'Name the authorised signatory, or tick that it is the point of contact.' });
+
+    // ---- Facility ----
+    if (!site.address_line1) out.push({ step: at('facility'), text: 'Address is required.' });
+    if (!site.city) out.push({ step: at('facility'), text: 'City is required.' });
+    if (!site.state) out.push({ step: at('facility'), text: 'State is required.' });
+    if (!RX.pincode.test(String(site.pincode ?? '')))
+      out.push({ step: at('facility'), text: 'Pincode must be six digits and cannot start with zero.' });
+
+    // ---- Payments ----
     const ifsc = String(company.ifsc ?? '');
     if (!linked && ifsc && !RX.ifsc.test(ifsc.toUpperCase()))
-      out.push({ step: at('banking'), text: 'IFSC must be eleven characters, like HDFC0000432.' });
+      out.push({ step: at('payments'), text: 'IFSC must be eleven characters, like HDFC0000432.' });
 
     return out;
   };
@@ -289,9 +296,10 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
   };
   const next = () => go(step + 1);
   const back = () => go(step - 1);
-  /* The one deliberate escape hatch: see the whole outstanding list without
-     having to clear every step in order first. It does not skip filling
-     anything in — submit() still runs the same full check. */
+  /* The one deliberate escape hatch: jump to the last step (Payments, where
+     the review and Create button live) without clearing every step in
+     order first. It does not skip filling anything in — submit() still
+     runs the same full check. */
   const skipToReview = () => go(steps.length - 1, true);
 
   const submit = async () => {
@@ -313,10 +321,23 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
       ...(customIndustryMode ? { industry: null, services_text: customIndustryText.trim() } : {}),
       plants: sameAsRegistered ? [] : plants,
     };
+    // Agreements (NDA) and proprietor details are not collected at onboarding.
+    const {
+      nda_status: _nda, nda_signed_date: _ndaDate,
+      proprietor_pan: _pp, proprietor_aadhaar_last4: _pa, proprietor_same_as_poc: _ps,
+      entity: _entity, cin: _cin, ...companyRest
+    } = company;
+    const companyOut: Vals = {
+      ...companyRest,
+      authorised_signatory: signatorySameAsPoc
+        ? contacts[0].name.trim() : String(company.authorised_signatory ?? '').trim(),
+      // Entity (and CIN with it) only when there is no GST certificate to read it from.
+      ...(!hasGstCert && company.entity ? { entity: company.entity, cin: company.cin ?? null } : {}),
+    };
     const res = await createVendor({
       linkCompanyId: linkTo,
-      company: linked ? {} : company,
-      site: sitePayload, operations: ops, certificates: certs,
+      company: linked ? {} : companyOut,
+      site: sitePayload, operations: ops, certificates: showCtoEpr ? certs : {},
       contacts: contacts.map((c, i) => ({ ...c, rank: i + 1 })),
       geography: geo, categories: pickedCats, subcategories: pickedSubs,
     });
@@ -490,11 +511,15 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
             </div>
           )}
 
-          {current.id === 'identity' && (
+          {current.id === 'company' && (
             <>
+              <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)' }}>
+                Company details
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Start with the GSTIN. The PAN sits inside it, which is how the company
-                is recognised, and the industry decides which steps follow.
+                is recognised, and the industry decides what the Facility step asks for.
               </p>
 
               <FieldGrid fields={regFields} values={site}
@@ -577,8 +602,8 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
 
               {linked ? (
                 <div className="note mt-5">
-                  <b>Company details come from {parent?.company_code}.</b> Identity,
-                  banking and agreements already exist and are shared by every site.
+                  <b>Company details come from {parent?.company_code}.</b> Identity
+                  and banking already exist and are shared by every site.
                   Edit them on any of that company&apos;s records and all of them see it.
                 </div>
               ) : (
@@ -586,7 +611,7 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                   <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3"
                        style={{ color: 'var(--p600)' }}>Company</div>
                   <FieldGrid
-                    fields={sec('identity').fields.filter(f => !['pan', 'manufactures_in_house'].includes(f.key))}
+                    fields={sec('identity').fields.filter(f => !['pan', 'entity', 'cin', 'manufactures_in_house'].includes(f.key))}
                     values={company}
                     onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
                   <div className="hint mt-3">PAN will be {pan ?? 'taken from the GSTIN'}.</div>
@@ -596,34 +621,36 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                     {renderDocCard('pan')}
                     {company.is_msme === true && renderDocCard('udyam')}
                   </div>
+
+                  <div className="mt-5">
+                    {hasGstCert ? (
+                      <div className="hint">
+                        Entity type will be read from the GST certificate once it uploads — nothing to choose here.
+                      </div>
+                    ) : (
+                      <div className="grid md:grid-cols-2 gap-4">
+                        <div>
+                          <label className="lab" htmlFor="entity">Entity type</label>
+                          <select id="entity" value={String(company.entity ?? '')}
+                                  onChange={e => setCompany(p => ({ ...p, entity: e.target.value }))}>
+                            <option value="">Select…</option>
+                            {ONBOARD_ENTITY_TYPES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+                          </select>
+                          <div className="hint">Only asked when no GST certificate is attached above.</div>
+                        </div>
+                        <div>
+                          <FieldGrid fields={sec('identity').fields.filter(f => f.key === 'cin')}
+                                     values={company} onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
-            </>
-          )}
-
-          {current.id === 'site' && (
-            <>
-              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
-                Where this plant is. A second plant becomes a second linked record.
-              </p>
-              <FieldGrid
-                fields={sec('site').fields.filter(f =>
-                  !['gstin', 'industry', 'geo_outside_india'].includes(f.key))}
-                values={site} onChange={(k, v) => setSite(p => ({ ...p, [k]: v }))} />
-              {gstState && site.state && gstState !== site.state && (
-                <div className="err">The GSTIN says {gstState}. These should match.</div>
-              )}
-
-              {!sameAsRegistered && (
-                <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
-                  <PlantBlocks plants={plants} onChange={setPlantField} />
-                </div>
-              )}
-            </>
-          )}
-
-          {current.id === 'geography' && (
-            <>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Serviceable geography
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Pick a region and its states appear, all selected. Untick anything this
                 site does not serve.
@@ -681,11 +708,10 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                 );
               })}
               <div className="hint">{geo.length} of {STATES.length} states selected.</div>
-            </>
-          )}
-
-          {current.id === 'contacts' && (
-            <>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Contacts
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 Two are required.
               </p>
@@ -722,79 +748,159 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                   + Add another contact
                 </button>
               )}
+              {!linked && (
+                <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
+                  <div className="text-[12px] font-bold mb-3" style={{ color: 'var(--head)' }}>Authorised signatory</div>
+                  <label className="flex items-start gap-2 text-[13px] mb-3" style={{ cursor: 'pointer' }}>
+                    <input type="checkbox" checked={signatorySameAsPoc}
+                           onChange={e => setSignatorySameAsPoc(e.target.checked)}
+                           style={{ width: 'auto', marginTop: 2 }} />
+                    Authorised signatory is the same as the point of contact
+                  </label>
+                  {signatorySameAsPoc ? (
+                    <div className="hint">
+                      {contacts[0].name.trim()
+                        ? `${contacts[0].name.trim()} (primary contact) will be recorded as the authorised signatory.`
+                        : 'The primary contact above will be recorded as the authorised signatory.'}
+                    </div>
+                  ) : (
+                    <div className="grid md:grid-cols-2 gap-4">
+                      <div>
+                        <label className="lab" htmlFor="authorised_signatory">
+                          Authorised signatory&apos;s name <span className="req">*</span>
+                        </label>
+                        <input id="authorised_signatory" maxLength={100}
+                               value={String(company.authorised_signatory ?? '')}
+                               onChange={e => setCompany(p => ({ ...p, authorised_signatory: e.target.value }))} />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Commercials
+              </div>
+              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
+                {sec('commercial').blurb}
+              </p>
+              <FieldGrid fields={sec('commercial').fields} values={company}
+                         onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
             </>
           )}
 
-          {(current.id === 'operations' || current.id === 'fleet') && (
+          {current.id === 'facility' && (
             <>
+              <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)' }}>
+                Facility
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
-                {sec(current.id).blurb}
+                Where this plant is. A second plant becomes a second linked record.
               </p>
-              <FieldGrid fields={sec(current.id).fields} values={ops}
-                         onChange={(k, v) => setOps(p => ({ ...p, [k]: v }))} />
-              {current.id === 'operations' && pickedSubDetails.length > 0 && (
+              <FieldGrid
+                fields={sec('site').fields.filter(f =>
+                  !['gstin', 'industry', 'geo_outside_india'].includes(f.key))}
+                values={site} onChange={(k, v) => setSite(p => ({ ...p, [k]: v }))} />
+              {gstState && site.state && gstState !== site.state && (
+                <div className="err">The GSTIN says {gstState}. These should match.</div>
+              )}
+
+              {!sameAsRegistered && (
                 <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
-                  <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-1" style={{ color: 'var(--p600)' }}>
-                    Minimum order quantity, per product
-                  </div>
-                  <p className="text-[13px] mb-3" style={{ color: 'var(--faint)' }}>
-                    One MOQ for each product picked under Service category.
-                  </p>
-                  <div className="grid md:grid-cols-2 gap-4">
-                    {pickedSubDetails.map(s => (
-                      <div key={s.id}>
-                        <label className="lab" htmlFor={`moq_${s.id}`}>{s.label}</label>
-                        <input id={`moq_${s.id}`} type="number"
-                               value={(ops.moq_by_subcategory as Record<string, string> | undefined)?.[s.id] ?? ''}
-                               onChange={e => setOps(p => {
-                                 const next = { ...((p.moq_by_subcategory as Record<string, string>) ?? {}) };
-                                 if (e.target.value === '') delete next[s.id]; else next[s.id] = e.target.value;
-                                 const { moq_by_subcategory: _drop, ...rest } = p;
-                                 return Object.keys(next).length ? { ...rest, moq_by_subcategory: next } : rest;
-                               })} />
-                      </div>
-                    ))}
-                  </div>
+                  <PlantBlocks plants={plants} onChange={setPlantField} />
                 </div>
+              )}
+              {industry && (
+                <>
+                  <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                       style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                    {opsSec === 'fleet' ? 'Fleet' : 'Operational capacity'}
+                  </div>
+                  <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
+                    {sec(opsSec).blurb}
+                  </p>
+                  <FieldGrid fields={sec(opsSec).fields} values={ops}
+                             onChange={(k, v) => setOps(p => ({ ...p, [k]: v }))} />
+                  {opsSec === 'operations' && pickedSubDetails.length > 0 && (
+                    <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
+                      <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-1" style={{ color: 'var(--p600)' }}>
+                        Minimum order quantity, per product
+                      </div>
+                      <p className="text-[13px] mb-3" style={{ color: 'var(--faint)' }}>
+                        One MOQ for each product picked under Service category.
+                      </p>
+                      <div className="grid md:grid-cols-2 gap-4">
+                        {pickedSubDetails.map(s => (
+                          <div key={s.id}>
+                            <label className="lab" htmlFor={`moq_${s.id}`}>{s.label}</label>
+                            <input id={`moq_${s.id}`} type="number"
+                                   value={(ops.moq_by_subcategory as Record<string, string> | undefined)?.[s.id] ?? ''}
+                                   onChange={e => setOps(p => {
+                                     const next = { ...((p.moq_by_subcategory as Record<string, string>) ?? {}) };
+                                     if (e.target.value === '') delete next[s.id]; else next[s.id] = e.target.value;
+                                     const { moq_by_subcategory: _drop, ...rest } = p;
+                                     return Object.keys(next).length ? { ...rest, moq_by_subcategory: next } : rest;
+                                   })} />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+              {showCtoEpr && (
+                <>
+                  <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                       style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                    Consent to Operate &amp; EPR
+                  </div>
+                  <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
+                    {sec('cto').blurb} Everything here is optional now and can be
+                    filled in when the certificate arrives.
+                  </p>
+                  <FieldGrid fields={sec('cto').fields} values={certs}
+                             onChange={(k, v) => setCerts(p => ({ ...p, [k]: v }))} />
+                  {renderDocCard('cto')}
+                  <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--line)' }}>
+                    <div className="text-[12px] font-bold mb-3" style={{ color: 'var(--head)' }}>EPR registration</div>
+                    <p className="text-[13px] mb-3" style={{ color: 'var(--faint)' }}>{sec('epr').blurb}</p>
+                    <FieldGrid fields={sec('epr').fields} values={certs}
+                               onChange={(k, v) => setCerts(p => ({ ...p, [k]: v }))} />
+                    {renderDocCard('epr')}
+                  </div>
+                </>
               )}
             </>
           )}
 
-          {['commercial', 'banking', 'agreements'].includes(current.id) && (
-            linked && current.id !== 'commercial' ? (
-              <div className="note">
-                <b>Skipped.</b> {sec(current.id).label} belongs to the company, and this
-                site is linked to {parent?.company_code}, which already has it.
+          {current.id === 'payments' && (
+            <>
+              <div className="text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)' }}>
+                Bank and payment details
               </div>
-            ) : (
-              <>
-                <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
-                  {sec(current.id).blurb}
-                </p>
-                <FieldGrid fields={sec(current.id).fields} values={company}
-                           onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
-                {current.id === 'banking' && renderDocCard('cheque')}
-                {current.id === 'agreements' && renderDocCard('nda')}
-              </>
-            )
-          )}
-
-          {['cto', 'epr'].includes(current.id) && (
-            <>
+              {linked ? (
+                <div className="note">
+                  <b>Skipped.</b> Bank details belong to the company, and this site is
+                  linked to {parent?.company_code}, which already has them.
+                </div>
+              ) : (
+                <>
+                  <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
+                    {sec('banking').blurb}
+                  </p>
+                  <FieldGrid fields={sec('banking').fields} values={company}
+                             onChange={(k, v) => setCompany(p => ({ ...p, [k]: v }))} />
+                  <div className="mt-5">{renderDocCard('cheque')}</div>
+                </>
+              )}
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Documents
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
-                {sec(current.id).blurb} Everything here is optional now and can be
-                filled in when the certificate arrives.
-              </p>
-              <FieldGrid fields={sec(current.id).fields} values={certs}
-                         onChange={(k, v) => setCerts(p => ({ ...p, [k]: v }))} />
-              {renderDocCard(current.id)}
-            </>
-          )}
-
-          {current.id === 'documents' && (
-            <>
-              <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
-                Most documents were already asked for on the step they belong to —
+                Most documents were already asked for where they belong —
                 here is where things stand, plus anything extra. Nothing here blocks
                 creating the vendor. PDF, JPG or PNG, up to 10 MB each.
               </p>
@@ -806,8 +912,8 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                   <div className="grid gap-2">
                     {docs.filter(d => CONTEXTUAL_DOC_CODES.includes(d.code)).map(d => {
                       const ready = !!files[d.code];
-                      const stepId = d.code === 'gst' || d.code === 'pan' || d.code === 'udyam' ? 'identity'
-                        : d.code === 'cheque' ? 'banking' : d.code === 'nda' ? 'agreements' : d.code;
+                      const stepId = d.code === 'cheque' ? 'payments'
+                        : d.code === 'cto' || d.code === 'epr' ? 'facility' : 'company';
                       return (
                         <div key={d.code} className="flex items-center justify-between gap-3">
                           <span className="text-[13px]" style={{ color: 'var(--head)' }}>
@@ -913,11 +1019,10 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                   No document rules are set up. Run <b>03_reference_data.sql</b> in Supabase.
                 </div>
               )}
-            </>
-          )}
-
-          {current.id === 'review' && (
-            <>
+              <div className="mt-8 pt-6 border-t text-[11px] font-bold uppercase tracking-[.07em] mb-3"
+                   style={{ color: 'var(--p600)', borderColor: 'var(--line)' }}>
+                Review and create
+              </div>
               <p className="text-[13.5px] mb-4" style={{ color: 'var(--faint)' }}>
                 A last look before this is written to the database.
               </p>
@@ -926,11 +1031,16 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
                   ['Company', linked ? `${parent?.legal_name} (linked)` : String(company.legal_name ?? '—')],
                   ['GSTIN', gstin || '—'],
                   ['PAN', pan ?? '—'],
+                  ['Entity type', linked ? 'From the linked company'
+                    : hasGstCert ? 'Read from the GST certificate'
+                    : (ONBOARD_ENTITY_TYPES.find(([c]) => c === company.entity)?.[1] ?? '—')],
                   ['Industry', customIndustryMode
                     ? (customIndustryText.trim() ? `${customIndustryText.trim()} (new, shows under Others)` : '—')
                     : String(site.industry ?? '—')],
                   ['Address', [site.address_line1, site.city, site.state, site.pincode]
                     .filter(Boolean).join(', ') || '—'],
+                  ['Authorised signatory', linked ? 'From the linked company'
+                    : (signatorySameAsPoc ? contacts[0].name.trim() : String(company.authorised_signatory ?? '').trim()) || '—'],
                   ['Contacts', contacts.filter(c => c.name.trim()).map(c => c.name).join(', ') || '—'],
                   ['Serviceable states', geo.length ? `${geo.length} selected` : '—'],
                   ['Service categories', pickedCats.length
@@ -961,12 +1071,12 @@ export default function Wizard({ cats, docRules }: { cats: Cat[]; docRules: DocR
               Back
             </button>
             <div className="flex gap-3 flex-wrap">
-              {current.id !== 'review' && (
+              {current.id !== 'payments' && (
                 <button type="button" className="btn btn-o" onClick={skipToReview}>
                   Skip to review
                 </button>
               )}
-              {current.id === 'review' ? (
+              {current.id === 'payments' ? (
                 <button type="button" className="btn btn-p" onClick={submit} disabled={busy}>
                   {(busy || uploading) && <span className="spinner" aria-hidden="true" />}
                   {uploading || (busy ? 'Creating…' : 'Create vendor')}

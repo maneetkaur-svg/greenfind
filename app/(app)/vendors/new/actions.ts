@@ -1,7 +1,9 @@
 'use server';
 import { revalidatePath } from 'next/cache';
 import { createClient, getMe } from '@/lib/supabase/server';
-import { panFromGstin, RX } from '@/lib/constants';
+import { panFromGstin, RX, ONBOARD_ENTITY_TYPES } from '@/lib/constants';
+
+const ENTITY_NEEDS_CIN = ['pvt_ltd', 'public_ltd', 'llp'];
 
 export type LookupResult =
   | { found: false }
@@ -61,6 +63,13 @@ export async function createVendor(p: VendorPayload): Promise<CreateResult> {
     if (!p.company.legal_name) return { error: 'Legal name is required.' };
     if (p.company.is_msme === true && (!p.company.msme_category || !p.company.udyam_number))
       return { error: 'An MSME needs both an enterprise category and a Udyam number.' };
+    // Entity is only sent when no GST certificate was attached (otherwise it is
+    // read off the certificate after upload). Proprietorship is not offered.
+    const entity = String(p.company.entity ?? '').trim();
+    if (entity && !ONBOARD_ENTITY_TYPES.some(([code]) => code === entity))
+      return { error: 'That entity type cannot be chosen here.' };
+    if (ENTITY_NEEDS_CIN.includes(entity) && !String(p.company.cin ?? '').trim())
+      return { error: 'A CIN / LLPIN is required for Private Limited, Public Limited and LLP.' };
   }
 
   const named = p.contacts.filter(c => c.name.trim());
@@ -81,9 +90,24 @@ export async function createVendor(p: VendorPayload): Promise<CreateResult> {
     const { data: code, error: codeErr } = await supabase.rpc('next_company_code');
     if (codeErr) return { error: 'Could not generate a company code: ' + codeErr.message };
 
-    const body: Record<string, unknown> = { ...p.company, company_code: code, pan,
+    // Agreements (NDA) and proprietor details are not collected when adding a
+    // vendor — drop them even if a stale client sends them.
+    const {
+      nda_status: _nda, nda_signed_date: _ndaDate,
+      proprietor_pan: _pp, proprietor_aadhaar_last4: _pa, proprietor_same_as_poc: _ps,
+      ...companyIn
+    } = p.company;
+    const body: Record<string, unknown> = { ...companyIn, company_code: code, pan,
       created_by: me.id, updated_by: me.id };
     if (body.is_msme !== true) { body.msme_category = null; body.udyam_number = null; }
+    const entity = String(body.entity ?? '').trim();
+    if (!entity) { delete body.entity; delete body.cin; }
+    else {
+      body.entity = entity;
+      const cin = String(body.cin ?? '').trim().toUpperCase();
+      body.cin = ENTITY_NEEDS_CIN.includes(entity) && cin ? cin : null;
+    }
+    if (!String(body.authorised_signatory ?? '').trim()) delete body.authorised_signatory;
 
     const { data: company, error } = await supabase
       .from('company').insert(body).select('id').single();
@@ -137,10 +161,10 @@ export async function createVendor(p: VendorPayload): Promise<CreateResult> {
   if (Object.values(p.certificates).some(v => v !== null && v !== ''))
     await supabase.from('site_certificate_data').insert({ site_id: siteId, ...p.certificates });
 
-  // Entity type is no longer looked up here — there's no GST certificate to
-  // read yet at this point in the flow. It fills in automatically once the
-  // GST document is uploaded (documentActions.ts), or via
-  // scripts/import/extract-entity-from-certificates.ts for the backlog.
+  // Entity type is only saved here when it was picked from the dropdown (no
+  // GST certificate attached). Otherwise it fills in automatically once the
+  // GST document is uploaded (documentActions.ts — only when entity is still
+  // blank), or via scripts/import/extract-entity-from-certificates.ts.
 
   revalidatePath('/vendors');
   return { siteId };
