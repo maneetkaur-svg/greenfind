@@ -162,7 +162,8 @@ export default async function VendorsPage({
       <div className="mb-4">
         <SearchForm q={q} industries={industries} state={state} sort={sort} actions={
           <>
-            <a href={`/vendors/export?${exportParams.toString()}`} className="btn btn-o">⬇ Export</a>
+            <a href={`/vendors/export?${exportParams.toString()}`} className="btn btn-o"
+               title="Every field on the vendor form, as a CSV. Anything not filled in is left blank.">⬇ Export all details</a>
             {me?.role !== 'user' && (
               <>
                 {me?.role === 'super_admin' && <Link href="/vendors/import" className="btn btn-o">Import</Link>}
